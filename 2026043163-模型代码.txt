@@ -1,0 +1,881 @@
+import cv2
+import numpy as np
+import os
+import pandas as pd
+import random
+import timm
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from albumentations import Compose, Normalize, HorizontalFlip, Rotate, ColorJitter
+from albumentations.pytorch import ToTensorV2
+from sklearn.metrics import cohen_kappa_score, accuracy_score
+from sklearn.model_selection import train_test_split
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
+from scipy.optimize import minimize
+import torch.nn.functional as F
+
+# ==============================================================================
+# 0. Global Settings
+# ==============================================================================
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+set_seed(42)
+
+# ==============================================================================
+# 1. Preprocessing Functions
+# ==============================================================================
+def circle_crop(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return image
+    cnt = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(cnt)
+    cropped_image = image[y:y + h, x:x + w]
+    return cropped_image
+
+def apply_ben_graham_preprocessing(image, sigmaX=30):
+    blurred_image = cv2.GaussianBlur(image, (0, 0), sigmaX)
+    processed_image = cv2.addWeighted(image, 4, blurred_image, -4, 128)
+    return processed_image
+
+def preprocess_directory(input_dir, output_dir, image_size):
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+        print(f"Creating directory: {output_dir}")
+    image_files = [f for f in os.listdir(input_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+    print(f"\nStarting to process directory: {input_dir}")
+    for filename in tqdm(image_files, desc=f"Processing {os.path.basename(input_dir)}"):
+        input_path = os.path.join(input_dir, filename)
+        output_path = os.path.join(output_dir, filename)
+        image = cv2.imread(input_path)
+        if image is None:
+            continue
+        processed_image = circle_crop(image)
+        processed_image = cv2.resize(processed_image, (image_size, image_size))
+        processed_image = apply_ben_graham_preprocessing(processed_image)
+        cv2.imwrite(output_path, processed_image)
+    print(f"Processing complete! Processed images saved to: {output_dir}")
+
+# ==============================================================================
+# 2. PyTorch Model and Data Classes
+# ==============================================================================
+def replace_batchnorm_with_groupnorm(module, num_groups=32):
+    for name, child in module.named_children():
+        if isinstance(child, nn.BatchNorm2d):
+            num_channels = child.num_features
+            if num_channels % num_groups == 0:
+                setattr(module, name, nn.GroupNorm(num_groups=num_groups, num_channels=num_channels))
+        else:
+            replace_batchnorm_with_groupnorm(child, num_groups)
+
+import torchvision.models as models
+
+
+# 在导入 torchvision 后添加 CBAM 的定义（若 torchvision 版本较低则手动实现）
+
+
+# ========== 新增：SimAM 注意力模块 ==========
+class SimAM(nn.Module):
+    """
+    SimAM: A Simple, Parameter-Free Attention Module for Convolutional Neural Networks
+    论文：http://proceedings.mlr.press/v139/yang21o/yang21o.pdf
+    """
+    def __init__(self, e_lambda=1e-4):
+        super(SimAM, self).__init__()
+        self.e_lambda = e_lambda
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        b, c, h, w = x.size()
+        n = w * h - 1
+        # 计算每个像素点与邻域均值的平方差
+        x_minus_mu_square = (x - x.mean(dim=[2, 3], keepdim=True)).pow(2)
+        # 计算能量函数的最小值（论文公式 4）
+        y = x_minus_mu_square / (4 * (x_minus_mu_square.sum(dim=[2, 3], keepdim=True) / n + self.e_lambda)) + 0.5
+        # 生成注意力权重并作用回原特征图
+        return x * self.sigmoid(y)
+
+
+# 修改后的 ResNet50Model
+import torchvision.models as models
+
+
+class ResNet50ModelWithAttention(nn.Module):
+    def __init__(self, model_name='resnet50', pretrained_model_path=None):
+        super().__init__()
+        self.model = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V1)
+        replace_batchnorm_with_groupnorm(self.model)
+
+        # 提取各层
+        self.conv1 = self.model.conv1
+        self.bn1 = self.model.bn1
+        self.relu = self.model.relu
+        self.maxpool = self.model.maxpool
+        self.layer1 = self.model.layer1
+        self.layer2 = self.model.layer2
+        self.layer3 = self.model.layer3
+        self.layer4 = self.model.layer4
+
+        # SimAM 注意力模块
+        self.simam = SimAM(e_lambda=1e-4)
+
+        # 新增：注意力图投影头（将特征图转为单通道注意力图）
+        self.attention_head = nn.Sequential(
+            nn.Conv2d(2048, 512, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(512, 1, kernel_size=1),
+            nn.Sigmoid()  # 输出 [0,1] 的注意力权重
+        )
+
+        self.avgpool = self.model.avgpool
+        self.fc = nn.Linear(2048, 5)  # 5分类
+
+        # 冻结策略
+        for param in self.parameters():
+            param.requires_grad = False
+        for param in self.layer3.parameters():
+            param.requires_grad = True
+        for param in self.layer4.parameters():
+            param.requires_grad = True
+        for param in self.fc.parameters():
+            param.requires_grad = True
+        for param in self.attention_head.parameters():
+            param.requires_grad = True
+
+        if pretrained_model_path and os.path.exists(pretrained_model_path):
+            self.model.load_state_dict(torch.load(pretrained_model_path), strict=False)
+
+    def forward(self, x):
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)  # shape: (B, 2048, H/32, W/32)
+
+        # 生成注意力图（用于损失引导）
+        attention_map = self.attention_head(x)  # (B, 1, H/32, W/32)
+        attention_map = torch.nn.functional.interpolate(
+            attention_map, size=(x.size(2) * 32, x.size(3) * 32),
+            mode='bilinear', align_corners=False
+        )  # 上采样到原图尺寸（512x512）
+
+        # 应用 SimAM 注意力
+        x = self.simam(x)
+
+        # 分类
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        logits = self.fc(x)
+
+        return logits, attention_map
+
+
+class CustomImageDataset(Dataset):
+    def __init__(self, img_dir, labels_df, mask_dir=None, annotated_ids=None, transform=None):
+        """
+        annotated_ids: set or list, 包含所有拥有手工掩膜的图像ID
+        """
+        self.img_dir = img_dir
+        self.labels_df = labels_df
+        self.mask_dir = mask_dir
+        self.annotated_ids = set(annotated_ids) if annotated_ids else set()
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.labels_df)
+
+    def __getitem__(self, idx):
+        img_id = self.labels_df.iloc[idx, 0]
+        label = int(self.labels_df.iloc[idx, 1])
+        img_path = os.path.join(self.img_dir, img_id + '.png')
+        img = cv2.imread(img_path)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+        # 获取图像当前尺寸（在未做增强前，预处理后的图像已经是 512x512）
+        h, w = img.shape[:2]
+
+        has_mask = img_id in self.annotated_ids
+
+        if has_mask and self.mask_dir:
+            # 读取掩膜
+            mask_ma = cv2.imread(os.path.join(self.mask_dir, f'{img_id}_Microaneurysm.png'), 0)
+            mask_he = cv2.imread(os.path.join(self.mask_dir, f'{img_id}_Hemorrhage.png'), 0)
+            mask_ex = cv2.imread(os.path.join(self.mask_dir, f'{img_id}_HardExudate.png'), 0)
+
+            # 如果读取失败，用全零填充
+            if mask_ma is None:
+                mask_ma = np.zeros((h, w), dtype=np.uint8)
+            if mask_he is None:
+                mask_he = np.zeros((h, w), dtype=np.uint8)
+            if mask_ex is None:
+                mask_ex = np.zeros((h, w), dtype=np.uint8)
+
+            # **关键修复：统一尺寸到与图像一致**
+            if mask_ma.shape[:2] != (h, w):
+                mask_ma = cv2.resize(mask_ma, (w, h), interpolation=cv2.INTER_NEAREST)
+            if mask_he.shape[:2] != (h, w):
+                mask_he = cv2.resize(mask_he, (w, h), interpolation=cv2.INTER_NEAREST)
+            if mask_ex.shape[:2] != (h, w):
+                mask_ex = cv2.resize(mask_ex, (w, h), interpolation=cv2.INTER_NEAREST)
+
+            mask_ma = (mask_ma > 127).astype(np.float32)
+            mask_he = (mask_he > 127).astype(np.float32)
+            mask_ex = (mask_ex > 127).astype(np.float32)
+            attention_map = np.maximum(mask_ma, np.maximum(mask_he, mask_ex))
+            attention_map = cv2.GaussianBlur(attention_map, (15, 15), 5)
+        else:
+            attention_map = np.zeros((h, w), dtype=np.float32)
+
+        if self.transform:
+            augmented = self.transform(image=img, mask=attention_map)
+            img = augmented['image']
+            attention_map = augmented['mask']
+
+        return img, label, attention_map, has_mask
+
+
+from albumentations import HorizontalFlip, Rotate, ColorJitter, Normalize
+from albumentations.pytorch import ToTensorV2
+
+def get_transforms_with_mask(data_type='train', image_size=512):
+    """带掩膜同步增强的 transform"""
+    if data_type == 'train':
+        return Compose([
+            Rotate(limit=40, border_mode=cv2.BORDER_CONSTANT, p=0.5),
+            HorizontalFlip(p=0.5),
+            ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1, hue=0.1, p=0.3),
+            Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+            ToTensorV2(),
+        ])
+    else:
+        return Compose([
+            Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+            ToTensorV2(),
+        ])
+
+
+# 或者使用 albumentations 的 DualTransform 同时处理图像和掩膜
+from albumentations import DualTransform
+
+
+
+# ==============================================================================
+# 3. Training and Prediction Functions
+# ==============================================================================
+class FocalLoss(nn.Module):
+    def __init__(self, gamma=2.0, alpha=None, reduction='mean'):
+        super(FocalLoss, self).__init__()
+        self.gamma = gamma
+        self.alpha = alpha
+        self.reduction = reduction
+
+    def forward(self, inputs, targets):
+        ce_loss = nn.functional.cross_entropy(inputs, targets, reduction='none')
+        pt = torch.exp(-ce_loss)
+        focal_loss = (1 - pt) ** self.gamma * ce_loss
+        if self.alpha is not None:
+            alpha_t = self.alpha[targets]
+            focal_loss = alpha_t * focal_loss
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        else:
+            return focal_loss
+
+
+def train_with_attention(model, train_loader, valid_loader, device, num_epochs, lr, image_size, lambda_att=0.1):
+    """
+    lambda_att: 注意力损失的权重系数
+    """
+    class_counts = [1736, 305, 933, 146, 248]
+    alpha_weights = 1.0 / torch.tensor(class_counts, dtype=torch.float)
+    alpha_weights = alpha_weights / alpha_weights.sum()
+    alpha_weights = alpha_weights.to(device)
+
+    cls_criterion = FocalLoss(gamma=2.0, alpha=alpha_weights)
+    att_criterion = nn.BCELoss()  # 二值交叉熵损失
+
+    params = [
+        {'params': model.layer3.parameters(), 'lr': lr * 0.1},  # 浅层用更低学习率
+        {'params': model.layer4.parameters(), 'lr': lr},
+        {'params': model.fc.parameters(), 'lr': lr},
+        {'params': model.attention_head.parameters(), 'lr': lr},
+        {'params': model.simam.parameters(), 'lr': lr}  # SimAM 参数极少，可用正常 lr
+    ]
+    optimizer = optim.AdamW(params, weight_decay=1e-5)
+    scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-6)
+
+    best_valid_kappa = 0.0
+    epochs_no_improve = 0
+    patience = 50
+    save_path = os.path.join(os.getcwd(), f'best_model_attention_{image_size}.pth')
+
+    for epoch in range(num_epochs):
+        model.train()
+        running_cls_loss = 0.0
+        running_att_loss = 0.0
+        att_batch_count=0
+
+
+        for images, labels, attention_maps, has_mask in tqdm(train_loader, desc="Training"):
+            images = images.to(device)
+            labels = labels.to(device).long()
+            attention_maps = attention_maps.to(device).unsqueeze(1)  # [B,1,H,W]
+            has_mask = has_mask.to(device)
+
+            optimizer.zero_grad()
+            logits, pred_attention = model(images)
+
+            cls_loss = cls_criterion(logits, labels)
+
+            # 注意力损失：仅对有真实掩膜的样本计算
+            if has_mask.sum() > 0:
+                # 筛选出有掩膜的样本
+                mask_indices = has_mask.nonzero(as_tuple=True)[0]
+                pred_att_sub = pred_attention[mask_indices]
+                true_att_sub = attention_maps[mask_indices]
+
+                # 尺寸对齐（通常已对齐，保留检查）
+                if pred_att_sub.shape[-2:] != true_att_sub.shape[-2:]:
+                    pred_att_sub = F.interpolate(pred_att_sub, size=true_att_sub.shape[-2:],
+                                                 mode='bilinear', align_corners=False)
+
+                att_loss = att_criterion(pred_att_sub, true_att_sub)
+                total_loss = cls_loss + lambda_att * att_loss
+                running_att_loss += att_loss.item()
+                att_batch_count += 1
+            else:
+                total_loss = cls_loss
+
+            total_loss.backward()
+            optimizer.step()
+            running_cls_loss += cls_loss.item()
+
+        train_cls_loss = running_cls_loss / len(train_loader)
+        train_att_loss = running_att_loss / att_batch_count if att_batch_count > 0 else 0.0
+
+        # 验证阶段（忽略注意力输出）
+        model.eval()
+        all_valid_labels = []
+        all_valid_preds = []
+        with torch.no_grad():
+            for images, labels, _, _ in tqdm(valid_loader, desc="Validating"):
+                images = images.to(device)
+                logits, _ = model(images)
+                preds = torch.argmax(logits, dim=1)
+                all_valid_labels.extend(labels.cpu().numpy())
+                all_valid_preds.extend(preds.cpu().numpy())
+
+        valid_kappa = cohen_kappa_score(all_valid_labels, all_valid_preds, weights='quadratic')
+        print(f"\nEpoch {epoch + 1}/{num_epochs}")
+        print(f"  Classification Loss: {train_cls_loss:.4f}, Attention Loss: {train_att_loss:.4f}")
+        print(f"  Validation Kappa: {valid_kappa:.4f}")
+
+        scheduler.step()
+
+        if valid_kappa > best_valid_kappa:
+            best_valid_kappa = valid_kappa
+            epochs_no_improve = 0
+            torch.save(model.state_dict(), save_path)
+            print(f"  -> Saved new best model! Kappa: {best_valid_kappa:.4f}")
+        else:
+            epochs_no_improve += 1
+
+        if epochs_no_improve >= patience:
+            break
+
+# 分类任务中不再需要阈值优化器，但为保持原有接口和调用流程，保留类定义但使其失效
+class OptimizedRounder:
+    def __init__(self):
+        self.global_coef_ = None
+        self.clinical_coef_ = None
+
+    def predict(self, X, coef):
+        """
+        X: logits 输出，shape (N, 5)
+        直接返回 argmax 类别
+        """
+        if X.ndim == 1:
+            # 兼容旧格式（但分类任务中不会出现）
+            return np.round(X).astype(int)
+        else:
+            return np.argmax(X, axis=1)
+
+    def fit_global(self, X, y):
+        """全局优化（分类任务中不做实际优化，直接返回虚拟阈值）"""
+        print("分类模式下，阈值优化器已禁用，直接使用 argmax 预测。")
+        self.global_coef_ = np.array([0, 1, 2, 3, 4], dtype=float)
+        return self.global_coef_
+
+    def fit_clinical(self, X, y, target_recall_4=0.8):
+        """临床优化（分类任务中不做实际优化）"""
+        print("分类模式下，临床阈值优化已禁用，直接使用 argmax 预测。")
+        self.clinical_coef_ = np.array([0, 1, 2, 3, 4], dtype=float)
+        return self.clinical_coef_
+
+def get_validation_predictions(loader, model, device):
+    """
+    返回:
+        all_logits: (N, 5) 模型输出的 logits
+        all_labels: (N,) 真实标签
+    """
+    model.eval()
+    all_logits = []
+    all_labels = []
+    with torch.no_grad():
+        for images, labels, _, _ in tqdm(loader, desc="Getting validation predictions"):
+            images = images.to(device)
+            logits,_  = model(images)          # (batch, 5)
+            all_logits.append(logits.cpu().numpy())
+            all_labels.extend(labels.cpu().numpy())
+    all_logits = np.concatenate(all_logits, axis=0)
+    all_labels = np.array(all_labels)
+    return all_logits, all_labels
+
+# ==================== 评估函数与 Grad-CAM ====================
+import matplotlib.pyplot as plt
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score,
+    roc_auc_score, average_precision_score, confusion_matrix,
+    roc_curve, precision_recall_curve
+)
+import seaborn as sns
+from collections import defaultdict
+
+def compute_multiclass_metrics(y_true, y_pred, y_score_probs, num_classes=5):
+    """
+    y_true: 真实整数标签 (0-4)
+    y_pred: 预测整数标签 (0-4)
+    y_score_probs: 模型 softmax 概率，shape (N, num_classes)
+    """
+    # 基本全局指标
+    acc = accuracy_score(y_true, y_pred)
+    prec_macro = precision_score(y_true, y_pred, average='macro', zero_division=0)
+    rec_macro = recall_score(y_true, y_pred, average='macro', zero_division=0)
+    f1_macro = f1_score(y_true, y_pred, average='macro', zero_division=0)
+
+    # 单类指标（重点关注3、4级）
+    print("\n--- 单类别详细指标 ---")
+    print(f"{'类别':<6} {'精确率':<10} {'召回率':<10} {'F1':<10} {'AUC':<10} {'AUPR':<10}")
+    print("-" * 60)
+    for c in range(num_classes):
+        y_true_bin = (y_true == c).astype(int)
+        y_pred_bin = (y_pred == c).astype(int)
+        prec = precision_score(y_true_bin, y_pred_bin, zero_division=0)
+        rec = recall_score(y_true_bin, y_pred_bin, zero_division=0)
+        f1 = f1_score(y_true_bin, y_pred_bin, zero_division=0)
+        try:
+            auc = roc_auc_score(y_true_bin, y_score_probs[:, c])
+        except ValueError:
+            auc = 0.0
+        try:
+            aupr = average_precision_score(y_true_bin, y_score_probs[:, c])
+        except ValueError:
+            aupr = 0.0
+        print(f"{c:<6} {prec:<10.4f} {rec:<10.4f} {f1:<10.4f} {auc:<10.4f} {aupr:<10.4f}")
+
+    # 手动计算 macro AUC 和 AUPR，避免任何索引错误
+    auc_list = []
+    aupr_list = []
+    for c in range(num_classes):
+        y_true_bin = (y_true == c).astype(int)
+        if y_true_bin.sum() == 0:
+            auc_list.append(0.0)
+            aupr_list.append(0.0)
+        else:
+            auc_list.append(roc_auc_score(y_true_bin, y_score_probs[:, c]))
+            aupr_list.append(average_precision_score(y_true_bin, y_score_probs[:, c]))
+    auc_macro = np.mean(auc_list)
+    aupr_macro = np.mean(aupr_list)
+
+    return acc, prec_macro, rec_macro, f1_macro, auc_macro, aupr_macro
+
+def plot_confusion_matrix(y_true, y_pred, save_path):
+    cm = confusion_matrix(y_true, y_pred, labels=range(5))
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=range(5), yticklabels=range(5))
+    plt.xlabel('Predicted')
+    plt.ylabel('True')
+    plt.title('Confusion Matrix')
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+
+def plot_multiclass_roc_curves(y_true, y_score_probs, save_path, num_classes=5):
+    plt.figure(figsize=(8, 6))
+    for c in range(num_classes):
+        y_true_bin = (y_true == c).astype(int)
+        if y_true_bin.sum() == 0:
+            continue
+        fpr, tpr, _ = roc_curve(y_true_bin, y_score_probs[:, c])
+        auc_val = roc_auc_score(y_true_bin, y_score_probs[:, c])
+        plt.plot(fpr, tpr, label=f'Class {c} (AUC = {auc_val:.3f})')
+    plt.plot([0, 1], [0, 1], 'k--')
+    plt.xlabel('False Positive Rate')
+    plt.ylabel('True Positive Rate')
+    plt.title('ROC Curves (One-vs-Rest)')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+
+def plot_multiclass_pr_curves(y_true, y_score_probs, save_path, num_classes=5):
+    plt.figure(figsize=(8, 6))
+    for c in range(num_classes):
+        y_true_bin = (y_true == c).astype(int)
+        if y_true_bin.sum() == 0:
+            continue
+        prec, rec, _ = precision_recall_curve(y_true_bin, y_score_probs[:, c])
+        aupr = average_precision_score(y_true_bin, y_score_probs[:, c])
+        plt.plot(rec, prec, label=f'Class {c} (AUPR = {aupr:.3f})')
+    plt.xlabel('Recall')
+    plt.ylabel('Precision')
+    plt.title('Precision-Recall Curves (One-vs-Rest)')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+
+# Grad-CAM 实现（适配分类输出）
+class GradCAM:
+    def __init__(self, model, target_layer,temperature=10.0):
+        self.model = model
+        self.target_layer = target_layer
+        self.temperature = temperature
+        self.gradients = None
+        self.activations = None
+        self._register_hooks()
+
+    def _register_hooks(self):
+        def forward_hook(module, input, output):
+            self.activations = output.detach()
+        def backward_hook(module, grad_input, grad_output):
+            self.gradients = grad_output[0].detach()
+        self.target_layer.register_forward_hook(forward_hook)
+        self.target_layer.register_backward_hook(backward_hook)
+
+    def __call__(self, input_tensor, target_class=None):
+        # 前向
+        output = self.model(input_tensor)
+        logits=output[0]# (1, 5)
+        if target_class is None:
+            target_class = logits.argmax().item()
+        else:
+            target_class = int(target_class)
+        original_logits = logits[0, target_class].detach().cpu().item()
+        if abs(original_logits)<1.0:
+            logits=logits.clone()
+            logits[0,target_class]=logits[0,target_class]*self.temperature
+        # 对目标类别的 logit 求梯度
+        self.model.zero_grad()
+        logits[0, target_class].backward()
+        # 计算权重
+        weights = self.gradients.mean(dim=[2, 3], keepdim=True)
+        cam = (weights * self.activations).sum(dim=1, keepdim=True)
+        cam = torch.relu(cam)
+        cam = cam.squeeze().cpu().numpy()
+        # 归一化
+        cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+        return cam
+
+def generate_gradcam_images(model, test_loader, device, save_dir, num_images=5,target_class=4,temperature=10.0):
+    os.makedirs(save_dir, exist_ok=True)
+    target_layer = model.model.layer4[-1].conv3
+    gradcam = GradCAM(model, target_layer,temperature=temperature)
+    model.eval()
+    count = 0
+    for images, labels,_,_ in test_loader:
+        images = images.to(device)
+        for idx in range(images.size(0)):
+            if count >= num_images:
+                break
+            img_tensor = images[idx:idx + 1]
+            img_np = img_tensor.cpu().squeeze().permute(1, 2, 0).numpy()
+            mean = np.array([0.485, 0.456, 0.406])
+            std = np.array([0.229, 0.224, 0.225])
+            img_np = img_np * std + mean
+            img_np = np.clip(img_np, 0, 1)
+            # 生成 CAM
+            cam = gradcam(img_tensor,target_class=target_class)
+            cam_resized = cv2.resize(cam, (512, 512))
+            heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
+            heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
+            overlay = 0.6 * heatmap / 255.0 + 0.4 * img_np
+            overlay = np.clip(overlay, 0, 1)
+            plt.imsave(os.path.join(save_dir, f'gradcam_{count + 1}.png'), overlay)
+            count += 1
+        if count >= num_images:
+            break
+    print(f"Grad-CAM 图像已保存至 {save_dir}")
+def generate_attention_maps(model, test_loader, device, save_dir, num_images=20,target_label=4):
+    """
+    直接使用模型内置 attention_head 输出的热力图，不依赖梯度。
+    完全不影响模型训练、推理和原有 Grad-CAM 功能。
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    model.eval()
+    count = 0
+
+    for images, labels, _, _ in test_loader:
+        images = images.to(device)
+        for idx in range(images.size(0)):
+            if count >= num_images:
+                break
+            if labels[idx].item() != target_label:
+                continue
+
+            img_tensor = images[idx:idx+1]
+
+            # 前向传播，只取 attention_map
+            with torch.no_grad():
+                _, att_map = model(img_tensor)   # att_map shape: [1, 1, H, W]
+            att_map = att_map.squeeze().cpu().numpy()  # [H, W]
+
+            # 反归一化图像
+            img_np = img_tensor.cpu().squeeze().permute(1, 2, 0).numpy()
+            mean = np.array([0.485, 0.456, 0.406])
+            std = np.array([0.229, 0.224, 0.225])
+            img_np = img_np * std + mean
+            img_np = np.clip(img_np, 0, 1)
+
+            # 缩放 attention_map 到图像尺寸并叠加
+            att_resized = cv2.resize(att_map, (img_np.shape[1], img_np.shape[0]))
+            heatmap = cv2.applyColorMap(np.uint8(255 * att_resized), cv2.COLORMAP_JET)
+            heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
+            overlay = 0.6 * heatmap / 255.0 + 0.4 * img_np
+            overlay = np.clip(overlay, 0, 1)
+
+            # 保存
+            plt.imsave(os.path.join(save_dir, f'attmap_{count+1}.png'), overlay)
+            count += 1
+
+        if count >= num_images:
+            break
+
+    print(f"Attention maps (from attention_head) saved to {save_dir}")
+
+def evaluate_test_set(model, test_loader, thresholds, device, test_name, save_base_dir='./evaluation_results'):
+    """
+    完整评估测试集，打印所有指标并保存曲线和 Grad-CAM 图像
+    thresholds 参数保留仅为兼容，实际不使用
+    """
+    # 获取 logits 和标签
+    logits, y_true = get_validation_predictions(test_loader, model, device)
+    mask = (y_true >= 0) & (y_true <= 4)
+    if not mask.all():
+        print(f"警告：发现非法标签 {np.unique(y_true[~mask])}，已过滤")
+        y_true = y_true[mask]
+        logits = logits[mask]
+    # 转换为概率和预测类别
+    y_score_probs = torch.softmax(torch.tensor(logits), dim=1).numpy()
+    y_pred = np.argmax(logits, axis=1)
+
+    # 计算指标
+    acc, prec, rec, f1, auc_macro, aupr_macro = compute_multiclass_metrics(y_true, y_pred, y_score_probs)
+    print(f"\n========== {test_name} 独立测试集全局指标 ==========")
+    print(f"Accuracy:  {acc:.4f}")
+    print(f"Precision (macro): {prec:.4f}")
+    print(f"Recall (macro):    {rec:.4f}")
+    print(f"F1-score (macro):  {f1:.4f}")
+    print(f"AUC (macro, OVR):  {auc_macro:.4f}")
+    print(f"AUPR (macro):      {aupr_macro:.4f}")
+    print(f"Quadratic Kappa:   {cohen_kappa_score(y_true, y_pred, weights='quadratic'):.4f}")
+
+    # 保存曲线
+    save_dir = os.path.join(save_base_dir, test_name)
+    os.makedirs(save_dir, exist_ok=True)
+    plot_confusion_matrix(y_true, y_pred, os.path.join(save_dir, 'confusion_matrix.png'))
+    plot_multiclass_roc_curves(y_true, y_score_probs, os.path.join(save_dir, 'roc_curves.png'))
+    plot_multiclass_pr_curves(y_true, y_score_probs, os.path.join(save_dir, 'pr_curves.png'))
+    print(f"\n混淆矩阵、ROC曲线、PR曲线已保存至 {save_dir}")
+
+    # Grad-CAM 图像（5张）
+    generate_gradcam_images(model, test_loader, device, os.path.join(save_dir, 'gradcam_images'), num_images=20,target_class=4,temperature=10.0)
+
+    return acc, prec, rec, f1, auc_macro, aupr_macro
+
+# ==============================================================================
+# 4. Main Execution Logic
+# ==============================================================================
+if __name__ == "__main__":
+    # ==================== 模式控制（通过注释切换） ====================
+    #MODE = 'train'   # 训练模式
+    MODE = 'test'     # 测试模式
+
+    # --- Step 1: Define Paths and Parameters ---
+    print("--- Step 1: Initializing paths and parameters ---")
+    MODEL_NAME = 'resnet50'
+    IMAGE_SIZE = 512
+    BATCH_SIZE = 4
+    NUM_EPOCHS = 300
+    LEARNING_RATE = 1e-4
+    NUM_WORKERS = 1
+
+    # --- Path Definitions ---
+    COMPETITION_DATA_DIR = r"F:\Deep learning\Deep1\project_data_no"
+    source_train_dir = os.path.join(COMPETITION_DATA_DIR, 'train_images')
+    source_test_dir = os.path.join(COMPETITION_DATA_DIR, 'test_images')
+    train_label_file = os.path.join(COMPETITION_DATA_DIR, 'train.csv')
+    test_label_file = os.path.join(COMPETITION_DATA_DIR, 'test.csv')
+    PREPROCESSED_DATA_INPUT_DIR = './preprocessed_512'
+    PREPROCESSED_DATA_WORKING_DIR = './Deep1'
+    PRETRAINED_MODEL_PATH = None
+    model_path = os.path.join(os.getcwd(), f'best_model_attention_{IMAGE_SIZE}.pth')
+    global_threshold_path = os.path.join(os.getcwd(), f'global_thresholds_{IMAGE_SIZE}.npy')
+    clinical_threshold_path = os.path.join(os.getcwd(), f'clinical_thresholds_{IMAGE_SIZE}.npy')
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Device being used: {device}")
+
+    # --- Step 2: Smartly Decide Which Image Dataset to Use ---
+    print("\n--- Step 2: Checking preprocessed data ---")
+    final_train_image_dir = os.path.join(PREPROCESSED_DATA_INPUT_DIR, f'train_images_preprocessed_{IMAGE_SIZE}')
+    final_test_image_dir = os.path.join(PREPROCESSED_DATA_INPUT_DIR, f'test_images_preprocessed_{IMAGE_SIZE}')
+    if os.path.exists(final_train_image_dir) and os.path.exists(final_test_image_dir):
+        print(f"Successfully found uploaded preprocessed data, using path: {PREPROCESSED_DATA_INPUT_DIR}")
+    else:
+        print(f"Preprocessed data not found at '{PREPROCESSED_DATA_INPUT_DIR}'.")
+        print("Will perform real-time preprocessing and save images to /kaggle/working/ directory.")
+        final_train_image_dir = os.path.join(PREPROCESSED_DATA_WORKING_DIR, f'train_images_preprocessed_{IMAGE_SIZE}')
+        final_test_image_dir = os.path.join(PREPROCESSED_DATA_WORKING_DIR, f'test_images_preprocessed_{IMAGE_SIZE}')
+        preprocess_directory(source_train_dir, final_train_image_dir, IMAGE_SIZE)
+        preprocess_directory(source_test_dir, final_test_image_dir, IMAGE_SIZE)
+
+    # --- 数据划分（训练集80%，验证集10%，独立测试集10%）---
+    all_labels_df = pd.read_csv(train_label_file)
+    train_val_df, test_df = train_test_split(
+        all_labels_df, test_size=0.1, random_state=42, stratify=all_labels_df['diagnosis']
+    )
+    valid_ratio = 0.1 / 0.9
+    train_df, valid_df = train_test_split(
+        train_val_df, test_size=valid_ratio, random_state=42, stratify=train_val_df['diagnosis']
+    )
+    print(f"数据划分完成：训练集 {len(train_df)}，验证集 {len(valid_df)}，独立测试集 {len(test_df)}")
+
+    # ==================== 训练模式 ====================
+    if MODE == 'train':
+        mask_dir = r'F:\Deep learning\Deep1\newtest\_3'
+        annotated_ids=['7bc4dd99eee5',
+                '7c90ab025331',
+                '7d626a7ffe76',
+                '8ac0c44bbf24',
+                '8af6a4e5396f',
+                '9cc6b1f9bcbd',
+                '15e96e848b46',
+                '25d069089c5e',
+                '55eb405ec71e',
+                'e037643244b7',
+                '838c87c63422',
+                'bd5013540a13',
+                'dad71ba27a9b',
+                'e3ec668f6fad',
+                'eadc57064154',
+                'ebe0175e530c',
+                'f58d37d48e42',
+                '21abd36095a1',
+                '22895c89792f',
+                '26463a5fb949']
+        print(f"有掩膜的样本数量: {len(annotated_ids)}")
+
+        # 使用支持掩膜同步增强的 transform
+        train_dataset = CustomImageDataset(
+            final_train_image_dir, train_df,
+            mask_dir=mask_dir,
+            annotated_ids=annotated_ids,
+            transform=get_transforms_with_mask('train', IMAGE_SIZE)
+        )
+        valid_dataset = CustomImageDataset(
+            final_train_image_dir, valid_df,
+            mask_dir=mask_dir,
+            annotated_ids=annotated_ids,
+            transform=get_transforms_with_mask('valid', IMAGE_SIZE)
+        )
+
+
+
+
+        train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True,
+                                  num_workers=NUM_WORKERS, pin_memory=True)
+        valid_loader = DataLoader(valid_dataset, batch_size=BATCH_SIZE, shuffle=False,num_workers=NUM_WORKERS, pin_memory=True)
+
+
+        model = ResNet50ModelWithAttention(model_name=MODEL_NAME, pretrained_model_path=None).to(device)
+
+        # 调用正确的训练函数，并设置注意力损失权重
+        train_with_attention(model, train_loader, valid_loader, device,
+                             num_epochs=NUM_EPOCHS, lr=LEARNING_RATE,
+                             image_size=IMAGE_SIZE, lambda_att=0.1)
+
+        # 后续阈值优化等代码保持不变...
+
+        # 加载最佳模型进行阈值优化（分类任务中阈值优化器实际无效，保留流程）
+        print("\n--- 阈值优化（分类模式下仅为兼容，实际不改变预测）---")
+        model_for_opt = ResNet50ModelWithAttention(model_name=MODEL_NAME, pretrained_model_path=None).to(device)
+        model_for_opt.load_state_dict(torch.load(model_path, map_location=device))
+        valid_dataset_opt = CustomImageDataset(final_train_image_dir, valid_df, transform=get_transforms_with_mask('valid',IMAGE_SIZE))
+        valid_loader_opt = DataLoader(valid_dataset_opt, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS)
+        val_logits, val_labels = get_validation_predictions(valid_loader_opt, model_for_opt, device)
+
+        opt_rounder = OptimizedRounder()
+        global_thresholds = opt_rounder.fit_global(val_logits, val_labels)
+        np.save(global_threshold_path, global_thresholds)
+        clinical_thresholds = opt_rounder.fit_clinical(val_logits, val_labels, target_recall_4=0.8)
+        np.save(clinical_threshold_path, clinical_thresholds)
+
+        # 在验证集上评估（直接 argmax）
+        val_preds = np.argmax(val_logits, axis=1)
+        final_val_kappa = cohen_kappa_score(val_labels, val_preds, weights='quadratic')
+        print(f"\n验证集 Kappa: {final_val_kappa:.4f}")
+
+        # 在独立测试集上评估
+        print("\n--- 独立测试集评估 ---")
+        test_dataset = CustomImageDataset(final_train_image_dir, test_df,mask_dir=mask_dir,annotated_ids=annotated_ids, transform=get_transforms_with_mask('valid',IMAGE_SIZE))
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS)
+        test_logits, test_labels = get_validation_predictions(test_loader, model_for_opt, device)
+        test_preds = np.argmax(test_logits, axis=1)
+        test_acc = accuracy_score(test_labels, test_preds)
+        test_kappa = cohen_kappa_score(test_labels, test_preds, weights='quadratic')
+        print(f"独立测试集结果: Accuracy = {test_acc:.4f}, Quadratic Kappa = {test_kappa:.4f}")
+        print("\n训练模式完成。")
+
+    # ==================== 测试模式 ====================
+    elif MODE == 'test':
+        print("\n========== 测试模式 ==========")
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"模型文件不存在: {model_path}，请先运行训练模式。")
+        if not os.path.exists(clinical_threshold_path):
+            raise FileNotFoundError(f"临床阈值文件不存在: {clinical_threshold_path}，请先运行训练模式。")
+
+        model = ResNet50ModelWithAttention(model_name=MODEL_NAME, pretrained_model_path=None).to(device)
+        model.load_state_dict(torch.load(model_path, map_location=device))
+
+        # 加载阈值（虽然分类中不使用，但保持原有变量）
+        optimized_coefficients = np.load(clinical_threshold_path)
+        print(f"加载临床最优阈值（分类模式下仅作占位）: {optimized_coefficients}")
+        print(test_df['diagnosis'].unique())
+
+        print("\n--- 独立测试集评估 ---")
+        test_dataset = CustomImageDataset(final_train_image_dir, test_df, transform=get_transforms_with_mask('valid',IMAGE_SIZE))
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS)
+        evaluate_test_set(model, test_loader, optimized_coefficients, device,
+                          test_name='test_1_mode', save_base_dir='./evaluation_results')
+        # 新增：单独保存 attention_head 输出的热力图（不依赖梯度）
+        attention_save_dir = './evaluation_results/test_mode/attention_maps'
+        generate_attention_maps(model, test_loader, device, attention_save_dir, num_images=30,target_label=4)
+        print("\n测试模式完成。")
+
+        ####不要再动它了####
